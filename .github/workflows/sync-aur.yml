@@ -154,7 +154,7 @@ jobs:
           set -Eeuo pipefail
           shopt -s inherit_errexit
 
-          PKG_DIR="openbot"
+          PKG_DIR="openbot-bin"
 
           RELEASES_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
             -H "Authorization: Bearer $GH_TOKEN" \
@@ -231,7 +231,7 @@ jobs:
                 su builder -c "makepkg --printsrcinfo > .SRCINFO"
               fi
               if [[ "$OPENBOT_CHANGED" == "true" ]]; then
-                cd /pkg/openbot
+                cd /pkg/openbot-bin
                 su builder -c "SRCDEST=/tmp updpkgsums && makepkg --printsrcinfo > .SRCINFO"
               fi
             '
@@ -266,8 +266,8 @@ jobs:
             MSGS+=("ntsync-iocp-dkms-git to $NTSYNC_VER")
           fi
           if [[ "$OPENBOT_CHANGED" == "true" ]]; then
-            git add openbot/PKGBUILD openbot/.SRCINFO
-            MSGS+=("openbot to $OPENBOT_TAG")
+            git add openbot-bin/PKGBUILD openbot-bin/.SRCINFO
+            MSGS+=("openbot-bin to $OPENBOT_TAG")
           fi
 
           COMMIT_MSG=$(IFS=", "; printf '%s' "${MSGS[*]}")
@@ -318,8 +318,8 @@ jobs:
         if: steps.check_openbot.outputs.changed == 'true'
         uses: KSXGitHub/github-actions-deploy-aur@v3
         with:
-          pkgname: openbot
-          pkgbuild: ./openbot/PKGBUILD
+          pkgname: openbot-bin
+          pkgbuild: ./openbot-bin/PKGBUILD
           commit_username: ${{ secrets.AUR_USERNAME }}
           commit_email: ${{ secrets.AUR_EMAIL }}
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
