@@ -1,5 +1,5 @@
-pkgbase = openbot
-	pkgdesc = Local-first desktop workspace for persistent AI teammates.
+pkgbase = openbot-bin
+	pkgdesc = Local-first desktop workspace for persistent AI teammates
 	pkgver = 0.81.3
 	pkgrel = 1
 	url = https://openbot.run
@@ -70,4 +70,4 @@ pkgbase = openbot
 	source_aarch64 = OpenBot-0.81.3-arm64.AppImage::https://github.com/nightly-labs/openbot/releases/download/v0.81.3/OpenBot-0.81.3-arm64.AppImage
 	b2sums_aarch64 = b25a6d77a2832e2a1619e32f90e1804991a40c4357a075f1563d82fec6901eefabd03f9a60acbebaca0df6689d0baf698052ec53b150aa27e2a193d26cf3de78
 
-pkgname = openbot
+pkgname = openbot-bin

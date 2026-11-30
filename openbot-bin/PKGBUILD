@@ -1,9 +1,9 @@
 # Maintainer: hotline1337 <denuvo at tuta dot io>
 
-pkgname=openbot
+pkgname=openbot-bin
 pkgver=0.81.3
 pkgrel=1
-pkgdesc="Local-first desktop workspace for persistent AI teammates."
+pkgdesc="Local-first desktop workspace for persistent AI teammates"
 arch=("x86_64" "aarch64")
 url="https://openbot.run"
 license=("PolyForm-Noncommercial-1.0.0")
