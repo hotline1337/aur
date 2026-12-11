@@ -255,23 +255,21 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          MSGS=()
+          # Osobny commit dla każdego zaktualizowanego pakietu (lub grupy pakietów).
           if [[ "$NYM_CHANGED" == "true" ]]; then
             git add nym-vpn-app-beta-bin/PKGBUILD nym-vpn-app-beta-bin/.SRCINFO \
                     nym-vpnd-beta-bin/PKGBUILD nym-vpnd-beta-bin/.SRCINFO
-            MSGS+=("nym-vpn to $NYM_TAG")
+            git commit -m "chore(nym-vpn-app-beta-bin, nym-vpnd-beta-bin): update to $NYM_TAG"
           fi
           if [[ "$NTSYNC_CHANGED" == "true" ]]; then
             git add ntsync-iocp-dkms-git/PKGBUILD ntsync-iocp-dkms-git/.SRCINFO
-            MSGS+=("ntsync-iocp-dkms-git to $NTSYNC_VER")
+            git commit -m "chore(ntsync-iocp-dkms-git): update to $NTSYNC_VER"
           fi
           if [[ "$OPENBOT_CHANGED" == "true" ]]; then
             git add openbot-bin/PKGBUILD openbot-bin/.SRCINFO
-            MSGS+=("openbot-bin to $OPENBOT_TAG")
+            git commit -m "chore(openbot-bin): update to $OPENBOT_TAG"
           fi
 
-          COMMIT_MSG=$(IFS=", "; printf '%s' "${MSGS[*]}")
-          git commit -m "chore: update $COMMIT_MSG"
           git push
 
       # --- Publikacja w AUR ---
