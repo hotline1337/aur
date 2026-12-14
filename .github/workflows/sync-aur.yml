@@ -200,21 +200,176 @@ jobs:
             } >> "$GITHUB_OUTPUT"
           fi
 
+      # --- discord-phoenix-sunbird-prerelease-bin ---
+      - name: Sprawdź aktualizacje discord-phoenix-sunbird-prerelease-bin
+        id: check_discord
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -Eeuo pipefail
+          shopt -s inherit_errexit
+
+          PKG_DIR="discord-phoenix-sunbird-prerelease-bin"
+          DISCORD_MANIFEST_URL="https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel=development&platform=linux&arch=x64"
+          DISCORD_DEFAULT_PREFIX="https://development.dl2.discordapp.net/distro/phoenix/development/linux/x64/"
+          SUNBIRD_SITE_URL="https://github.com/sunbird-tools/sunbird/releases/download/prerelease-build/site.tar.gz"
+
+          CUR_FIELDS=$(
+            # shellcheck source=/dev/null
+            source "$PKG_DIR/PKGBUILD"
+            printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+              "$pkgver" "$pkgrel" "$_sunbird_ver" "$_sunbird_rev" "$_distro_url" "${b2sums[1]:-}"
+          )
+          mapfile -t CUR_ARR <<< "$CUR_FIELDS"
+          CUR_PKGVER="${CUR_ARR[0]:-}"
+          CUR_PKGREL="${CUR_ARR[1]:-}"
+          CUR_SUNBIRD_VER="${CUR_ARR[2]:-}"
+          CUR_SUNBIRD_REV="${CUR_ARR[3]:-}"
+          CUR_DISTRO_URL="${CUR_ARR[4]:-}"
+          CUR_SITE_B2SUM="${CUR_ARR[5]:-}"
+
+          if [[ -z "$CUR_PKGVER" || ! "$CUR_PKGREL" =~ ^[0-9]+$ ]]; then
+            echo "Nieprawidłowe pkgver/pkgrel w $PKG_DIR/PKGBUILD ('$CUR_PKGVER'-'$CUR_PKGREL')" >&2
+            exit 1
+          fi
+
+          MANIFEST_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 "$DISCORD_MANIFEST_URL")
+          NEW_DISCORD_VER=$(jq -r '(.full.host_version | map(tostring) | join(".")) // empty' <<< "$MANIFEST_JSON")
+          NEW_DISTRO_URL=$(jq -r '.full.url // empty' <<< "$MANIFEST_JSON")
+          NEW_DISTRO_SHA256=$(jq -r '.full.package_sha256 // empty' <<< "$MANIFEST_JSON")
+
+          if [[ ! "$NEW_DISCORD_VER" =~ ^[0-9]+(\.[0-9]+)+$ ]] ||
+             [[ ! "$NEW_DISTRO_URL" =~ ^https://[A-Za-z0-9.-]+/.+/full\.distro$ ]] ||
+             [[ ! "$NEW_DISTRO_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Nieprawidłowy manifest Discord Phoenix (ver='$NEW_DISCORD_VER' url='$NEW_DISTRO_URL')" >&2
+            exit 1
+          fi
+
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf -- "$TMP_DIR"' EXIT
+
+          curl -fsSL --connect-timeout 15 --max-time 300 -o "$TMP_DIR/site.tar.gz" "$SUNBIRD_SITE_URL"
+          tar -xzf "$TMP_DIR/site.tar.gz" -C "$TMP_DIR" "version.json" "plugins/libphoenix-linux-x86_64.so"
+
+          NEW_SUNBIRD_VER=$(jq -r '.loader // empty' "$TMP_DIR/version.json")
+          WANT_CRC=$(jq -r '.loader_crcs["libphoenix-linux-x86_64.so"] // empty' "$TMP_DIR/version.json")
+          if [[ -z "$NEW_SUNBIRD_VER" || ! "$NEW_SUNBIRD_VER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "Nieprawidłowa wersja loadera w site.tar.gz: '$NEW_SUNBIRD_VER'" >&2
+            exit 1
+          fi
+
+          GOT_CRC=$(gzip -c < "$TMP_DIR/plugins/libphoenix-linux-x86_64.so" | tail -c8 | od -An -N4 -tu4 | tr -d ' \n')
+          if [[ -z "$WANT_CRC" || "$WANT_CRC" != "$GOT_CRC" ]]; then
+            echo "Niezgodność CRC-32 loadera Sunbird (version.json='$WANT_CRC', got='$GOT_CRC')" >&2
+            exit 1
+          fi
+
+          NEW_SITE_B2SUM=$(b2sum "$TMP_DIR/site.tar.gz" | awk '{print $1}')
+
+          SHORT_SHA="${NEW_SUNBIRD_VER#*-}"
+          SHORT_SHA="${SHORT_SHA%%-*}"
+          if [[ ! "$SHORT_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
+            echo "Nie udało się odczytać skróconego commita z loadera '$NEW_SUNBIRD_VER'" >&2
+            exit 1
+          fi
+
+          COMMIT_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/sunbird-tools/sunbird/commits/$SHORT_SHA")
+          NEW_SUNBIRD_REV=$(jq -r '.sha // empty' <<< "$COMMIT_JSON")
+          if [[ ! "$NEW_SUNBIRD_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Nie udało się rozwiązać commita Sunbird dla '$SHORT_SHA'" >&2
+            exit 1
+          fi
+
+          DISCORD_CHANGED=false
+          SUNBIRD_CHANGED=false
+          if [[ "$NEW_DISCORD_VER" != "$CUR_PKGVER" || "$NEW_DISTRO_URL" != "$CUR_DISTRO_URL" ]]; then
+            DISCORD_CHANGED=true
+          fi
+          if [[ "$NEW_SUNBIRD_VER" != "$CUR_SUNBIRD_VER" || "$NEW_SUNBIRD_REV" != "$CUR_SUNBIRD_REV" || "$NEW_SITE_B2SUM" != "$CUR_SITE_B2SUM" ]]; then
+            SUNBIRD_CHANGED=true
+          fi
+
+          if [[ "$DISCORD_CHANGED" == false && "$SUNBIRD_CHANGED" == false ]]; then
+            echo "discord-phoenix-sunbird-prerelease-bin jest aktualny ($CUR_PKGVER-$CUR_PKGREL, sunbird $CUR_SUNBIRD_VER)."
+            printf 'changed=false\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$DISCORD_CHANGED" == true && "$SUNBIRD_CHANGED" == true ]]; then
+            UPDATE_KIND="discord+sunbird"
+            NEW_PKGVER="$NEW_DISCORD_VER"
+            NEW_PKGREL=1
+            VERSION_LABEL="${NEW_PKGVER}-${NEW_PKGREL} (sunbird ${NEW_SUNBIRD_VER})"
+          elif [[ "$DISCORD_CHANGED" == true ]]; then
+            UPDATE_KIND="discord"
+            NEW_PKGVER="$NEW_DISCORD_VER"
+            NEW_PKGREL=1
+            VERSION_LABEL="${NEW_PKGVER}-${NEW_PKGREL}"
+          else
+            UPDATE_KIND="sunbird"
+            NEW_PKGVER="$CUR_PKGVER"
+            NEW_PKGREL=$(( CUR_PKGREL + 1 ))
+            VERSION_LABEL="${NEW_PKGVER}-${NEW_PKGREL} (sunbird ${NEW_SUNBIRD_VER})"
+          fi
+
+          DISTRO_URL_EXPR="$NEW_DISTRO_URL"
+          if [[ "$NEW_DISTRO_URL" == "${DISCORD_DEFAULT_PREFIX}${NEW_PKGVER}/full.distro" ]]; then
+            DISTRO_URL_EXPR="${DISCORD_DEFAULT_PREFIX}\${pkgver}/full.distro"
+          fi
+
+          echo "Aktualizacja $PKG_DIR ($UPDATE_KIND): $CUR_PKGVER-$CUR_PKGREL ($CUR_SUNBIRD_VER) -> $VERSION_LABEL"
+
+          awk \
+            -v pkgver="$NEW_PKGVER" \
+            -v pkgrel="$NEW_PKGREL" \
+            -v sunbird_ver="$NEW_SUNBIRD_VER" \
+            -v sunbird_rev="$NEW_SUNBIRD_REV" \
+            -v distro_url="$DISTRO_URL_EXPR" \
+            '
+            BEGIN { OFS = "=" }
+            /^pkgver=/ { print "pkgver", pkgver; next }
+            /^pkgrel=/ { print "pkgrel", pkgrel; next }
+            /^_sunbird_ver=/ { print "_sunbird_ver", "\"" sunbird_ver "\""; next }
+            /^_sunbird_rev=/ { print "_sunbird_rev", "\"" sunbird_rev "\""; next }
+            /^_distro_url=/ { print "_distro_url", "\"" distro_url "\""; next }
+            { print }
+            ' "$PKG_DIR/PKGBUILD" > "$TMP_DIR/PKGBUILD.new"
+          mv -- "$TMP_DIR/PKGBUILD.new" "$PKG_DIR/PKGBUILD"
+
+          {
+            printf 'changed=true\n'
+            printf 'kind=%s\n' "$UPDATE_KIND"
+            printf 'pkgver=%s\n' "$NEW_PKGVER"
+            printf 'pkgrel=%s\n' "$NEW_PKGREL"
+            printf 'distro_sha256=%s\n' "$NEW_DISTRO_SHA256"
+            printf 'label=%s\n' "$VERSION_LABEL"
+          } >> "$GITHUB_OUTPUT"
+
       # --- Przeliczenie sum i generowanie .SRCINFO ---
       - name: Przelicz sumy i wygeneruj .SRCINFO
         if: >-
           steps.compare_nym.outputs.changed == 'true' ||
           steps.check_ntsync.outputs.changed == 'true' ||
-          steps.check_openbot.outputs.changed == 'true'
+          steps.check_openbot.outputs.changed == 'true' ||
+          steps.check_discord.outputs.changed == 'true'
         env:
           NYM_CHANGED: ${{ steps.compare_nym.outputs.changed }}
           NTSYNC_CHANGED: ${{ steps.check_ntsync.outputs.changed }}
           OPENBOT_CHANGED: ${{ steps.check_openbot.outputs.changed }}
+          DISCORD_CHANGED: ${{ steps.check_discord.outputs.changed }}
+          DISCORD_PKGVER: ${{ steps.check_discord.outputs.pkgver }}
+          DISCORD_SHA256: ${{ steps.check_discord.outputs.distro_sha256 }}
         run: |
           docker run --rm -v "$PWD:/pkg" -w /pkg \
             -e NYM_CHANGED="$NYM_CHANGED" \
             -e NTSYNC_CHANGED="$NTSYNC_CHANGED" \
             -e OPENBOT_CHANGED="$OPENBOT_CHANGED" \
+            -e DISCORD_CHANGED="$DISCORD_CHANGED" \
+            -e DISCORD_PKGVER="$DISCORD_PKGVER" \
+            -e DISCORD_SHA256="$DISCORD_SHA256" \
             archlinux:base-devel bash -c '
               set -Eeuo pipefail
               pacman -Sy --noconfirm pacman-contrib git
@@ -234,6 +389,15 @@ jobs:
                 cd /pkg/openbot-bin
                 su builder -c "SRCDEST=/tmp updpkgsums && makepkg --printsrcinfo > .SRCINFO"
               fi
+              if [[ "$DISCORD_CHANGED" == "true" ]]; then
+                cd /pkg/discord-phoenix-sunbird-prerelease-bin
+                su builder -c "SRCDEST=/tmp updpkgsums && makepkg --printsrcinfo > .SRCINFO"
+                GOT_SHA256=$(su builder -c "sha256sum \"/tmp/discord-phoenix-${DISCORD_PKGVER}.distro\"" | awk "{print \$1}")
+                if [[ "$GOT_SHA256" != "$DISCORD_SHA256" ]]; then
+                  echo "Niezgodność SHA-256 paczki Discord (oczekiwano $DISCORD_SHA256, otrzymano $GOT_SHA256)" >&2
+                  exit 1
+                fi
+              fi
             '
           sudo chown -R "$USER:$USER" .
 
@@ -242,7 +406,8 @@ jobs:
         if: >-
           steps.compare_nym.outputs.changed == 'true' ||
           steps.check_ntsync.outputs.changed == 'true' ||
-          steps.check_openbot.outputs.changed == 'true'
+          steps.check_openbot.outputs.changed == 'true' ||
+          steps.check_discord.outputs.changed == 'true'
         env:
           NYM_CHANGED: ${{ steps.compare_nym.outputs.changed }}
           NYM_TAG: ${{ steps.latest_nym.outputs.tag }}
@@ -250,6 +415,8 @@ jobs:
           NTSYNC_VER: ${{ steps.check_ntsync.outputs.pkgver }}
           OPENBOT_CHANGED: ${{ steps.check_openbot.outputs.changed }}
           OPENBOT_TAG: ${{ steps.check_openbot.outputs.tag }}
+          DISCORD_CHANGED: ${{ steps.check_discord.outputs.changed }}
+          DISCORD_LABEL: ${{ steps.check_discord.outputs.label }}
         run: |
           set -Eeuo pipefail
           git config user.name "github-actions[bot]"
@@ -268,6 +435,10 @@ jobs:
           if [[ "$OPENBOT_CHANGED" == "true" ]]; then
             git add openbot-bin/PKGBUILD openbot-bin/.SRCINFO
             git commit -m "chore(openbot-bin): update to $OPENBOT_TAG"
+          fi
+          if [[ "$DISCORD_CHANGED" == "true" ]]; then
+            git add discord-phoenix-sunbird-prerelease-bin/PKGBUILD discord-phoenix-sunbird-prerelease-bin/.SRCINFO
+            git commit -m "chore(discord-phoenix-sunbird-prerelease-bin): update to $DISCORD_LABEL"
           fi
 
           git push
@@ -322,3 +493,18 @@ jobs:
           commit_email: ${{ secrets.AUR_EMAIL }}
           ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           commit_message: "chore: update to ${{ steps.check_openbot.outputs.tag }} (auto)"
+
+      - name: Publikuj discord-phoenix-sunbird-prerelease-bin w AUR
+        if: steps.check_discord.outputs.changed == 'true'
+        uses: KSXGitHub/github-actions-deploy-aur@v3
+        with:
+          pkgname: discord-phoenix-sunbird-prerelease-bin
+          pkgbuild: ./discord-phoenix-sunbird-prerelease-bin/PKGBUILD
+          assets: |
+            discord-phoenix-sunbird-prerelease-bin/discord-phoenix.desktop
+            discord-phoenix-sunbird-prerelease-bin/sunbird-launcher.sh
+            discord-phoenix-sunbird-prerelease-bin/com.discord.libdiscord-512.png
+          commit_username: ${{ secrets.AUR_USERNAME }}
+          commit_email: ${{ secrets.AUR_EMAIL }}
+          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          commit_message: "chore: update to ${{ steps.check_discord.outputs.label }} (auto)"
