@@ -15,6 +15,7 @@ readonly DISCORD_MANIFEST_URL="https://discord.com/api/updates/distributions/pho
 readonly DISCORD_DEFAULT_DISTRO_PREFIX="https://development.dl2.discordapp.net/distro/phoenix/development/linux/x64/"
 readonly SUNBIRD_SITE_URL="https://github.com/sunbird-tools/sunbird/releases/download/prerelease-build/site.tar.gz"
 readonly SUNBIRD_GITHUB_API="https://api.github.com/repos/sunbird-tools/sunbird"
+readonly SUNBIRD_RELEASE_API="${SUNBIRD_GITHUB_API}/releases/tags/prerelease-build"
 
 DRY_RUN=false
 NO_BUILD=false
@@ -36,7 +37,7 @@ Options:
   -h, --help      Display this help message and exit
 
 Prerequisites:
-  curl, jq, tar, gzip, od, sha256sum, b2sum, updpkgsums, makepkg, brotli, magick
+  curl, jq, tar, gzip, od, sha256sum, updpkgsums, makepkg, brotli, magick
 
 Exit codes:
   0  Success (up to date or updated)
@@ -60,7 +61,7 @@ cleanup() {
 }
 
 require_commands() {
-  local -a required=(curl jq tar gzip od sha256sum b2sum updpkgsums makepkg brotli magick)
+  local -a required=(curl jq tar gzip od sha256sum updpkgsums makepkg brotli magick)
   local cmd
   for cmd in "${required[@]}"; do
     if ! command -v "${cmd}" >/dev/null 2>&1; then
@@ -154,9 +155,38 @@ fetch_discord_manifest() {
   fi
 }
 
+github_curl() {
+  local -a auth_args=()
+  if [[ -n "${GH_TOKEN:-}" ]]; then
+    auth_args=(-H "Authorization: Bearer ${GH_TOKEN}")
+  fi
+  curl -fsSL --connect-timeout 15 --max-time 60 \
+    "${auth_args[@]}" \
+    -H "Accept: application/vnd.github+json" \
+    "$1"
+}
+
+fetch_sunbird_release_metadata() {
+  local release_json
+  release_json=$(github_curl "${SUNBIRD_RELEASE_API}")
+
+  LATEST_SITE_SHA256=$(jq -r '(.assets[] | select(.name == "site.tar.gz") | .digest // empty) | sub("^sha256:"; "")' <<< "${release_json}")
+  if [[ ! "${LATEST_SITE_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+    log_error "Invalid or missing site.tar.gz SHA-256 digest in prerelease-build release: '${LATEST_SITE_SHA256}'"
+    exit 1
+  fi
+}
+
 fetch_sunbird_prerelease() {
   local site_tar="${WORKDIR}/site.tar.gz"
   curl -fsSL --connect-timeout 15 --max-time 300 -o "${site_tar}" "${SUNBIRD_SITE_URL}"
+
+  local got_sha256
+  got_sha256=$(sha256sum "${site_tar}" | awk '{print $1}')
+  if [[ "${got_sha256}" != "${LATEST_SITE_SHA256}" ]]; then
+    log_error "Sunbird site.tar.gz SHA-256 mismatch (release='${LATEST_SITE_SHA256}', got='${got_sha256}')"
+    exit 1
+  fi
 
   tar -xzf "${site_tar}" -C "${WORKDIR}" "version.json" "plugins/libphoenix-linux-x86_64.so"
 
@@ -176,8 +206,6 @@ fetch_sunbird_prerelease() {
     exit 1
   fi
 
-  LATEST_SITE_B2SUM=$(b2sum "${site_tar}" | awk '{print $1}')
-
   # Prerelease loader versions look like YYYY.MM.DD.HHMM-<short_sha>-pre.<run_id>
   local short_sha="${LATEST_SUNBIRD_VER#*-}"
   short_sha="${short_sha%%-*}"
@@ -187,7 +215,7 @@ fetch_sunbird_prerelease() {
   fi
 
   local commit_json
-  commit_json=$(curl -fsSL --connect-timeout 15 --max-time 60 "${SUNBIRD_GITHUB_API}/commits/${short_sha}")
+  commit_json=$(github_curl "${SUNBIRD_GITHUB_API}/commits/${short_sha}")
   LATEST_SUNBIRD_REV=$(jq -r '.sha // empty' <<< "${commit_json}")
   if [[ ! "${LATEST_SUNBIRD_REV}" =~ ^[0-9a-f]{40}$ ]]; then
     log_error "Could not resolve Sunbird commit for short SHA '${short_sha}'"
@@ -206,7 +234,7 @@ read_current_pkgbuild() {
     # shellcheck source=/dev/null
     source "${PKGBUILD_FILE}"
     printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
-      "${_pkgname}" "${pkgname}" "${pkgver}" "${pkgrel}" "${_sunbird_ver}" "${_sunbird_rev}" "${_distro_url}" "${b2sums[1]:-}"
+      "${_pkgname}" "${pkgname}" "${pkgver}" "${pkgrel}" "${_sunbird_ver}" "${_sunbird_rev}" "${_sunbird_sha256:-}" "${_distro_url}"
   )
 
   mapfile -t current_fields <<< "${parsed}"
@@ -216,8 +244,8 @@ read_current_pkgbuild() {
   CUR_REL="${current_fields[3]:-}"
   CUR_SUNBIRD_VER="${current_fields[4]:-}"
   CUR_SUNBIRD_REV="${current_fields[5]:-}"
-  CUR_DISTRO_URL="${current_fields[6]:-}"
-  CUR_SITE_B2SUM="${current_fields[7]:-}"
+  CUR_SUNBIRD_SHA256="${current_fields[6]:-}"
+  CUR_DISTRO_URL="${current_fields[7]:-}"
 }
 
 update_pkgbuild_fields() {
@@ -231,6 +259,7 @@ update_pkgbuild_fields() {
     -v pkgrel="${new_rel}" \
     -v sunbird_ver="${LATEST_SUNBIRD_VER}" \
     -v sunbird_rev="${LATEST_SUNBIRD_REV}" \
+    -v sunbird_sha256="${LATEST_SITE_SHA256}" \
     -v distro_url="${new_distro_url_expr}" \
     '
     BEGIN { OFS = "=" }
@@ -238,6 +267,7 @@ update_pkgbuild_fields() {
     /^pkgrel=/ { print "pkgrel", pkgrel; next }
     /^_sunbird_ver=/ { print "_sunbird_ver", "\"" sunbird_ver "\""; next }
     /^_sunbird_rev=/ { print "_sunbird_rev", "\"" sunbird_rev "\""; next }
+    /^_sunbird_sha256=/ { print "_sunbird_sha256", "\"" sunbird_sha256 "\""; next }
     /^_distro_url=/ { print "_distro_url", "\"" distro_url "\""; next }
     { print }
     ' "${PKGBUILD_FILE}" > "${tmp_pkgbuild}"
@@ -245,12 +275,44 @@ update_pkgbuild_fields() {
   mv -- "${tmp_pkgbuild}" "${PKGBUILD_FILE}"
 }
 
+restore_sunbird_skip_sum() {
+  local tmp_pkgbuild="${WORKDIR}/PKGBUILD.skip"
+
+  awk '
+    BEGIN { in_b2=0; idx=0 }
+    /^b2sums=\(/ { in_b2=1; idx=1; print; next }
+    in_b2 {
+      idx++
+      if (idx == 2) sub(/\x27[^\x27]*\x27|"[^"]*"/, "\x27SKIP\x27")
+      if ($0 ~ /\)[[:space:]]*(#.*)?$/) in_b2=0
+      print
+      next
+    }
+    { print }
+  ' "${PKGBUILD_FILE}" > "${tmp_pkgbuild}"
+
+  mv -- "${tmp_pkgbuild}" "${PKGBUILD_FILE}"
+
+  local sunbird_sum
+  sunbird_sum=$(
+    # shellcheck source=/dev/null
+    source "${PKGBUILD_FILE}"
+    printf '%s' "${b2sums[1]:-}"
+  )
+  if [[ "${sunbird_sum}" != "SKIP" ]]; then
+    log_error "Failed to preserve SKIP checksum for Sunbird source in PKGBUILD (got '${sunbird_sum}')"
+    exit 1
+  fi
+}
+
 stage_and_verify_sources() {
   local new_ver="$1"
   local srcdest="${WORKDIR}/srcdest"
   mkdir -p -- "${srcdest}"
 
-  cp -- "${WORKDIR}/site.tar.gz" "${srcdest}/sunbird-prerelease-${LATEST_SUNBIRD_VER}.tar.gz"
+  if [[ -f "${WORKDIR}/site.tar.gz" ]]; then
+    cp -- "${WORKDIR}/site.tar.gz" "${srcdest}/sunbird-prerelease-${LATEST_SUNBIRD_VER}.tar.gz"
+  fi
 
   local distro_dest="${srcdest}/${BASE_PKGNAME}-${new_ver}.distro"
   log_info "Downloading Discord Phoenix ${new_ver} for SHA-256 verification..."
@@ -274,21 +336,32 @@ main() {
 
   read_current_pkgbuild
   fetch_discord_manifest
-  fetch_sunbird_prerelease
+  fetch_sunbird_release_metadata
 
-  if [[ "${FORCE_UPDATE}" != true && \
-        "${LATEST_VER}" == "${CUR_VER}" && \
-        "${LATEST_DISTRO_URL}" == "${CUR_DISTRO_URL}" && \
-        "${LATEST_SUNBIRD_VER}" == "${CUR_SUNBIRD_VER}" && \
-        "${LATEST_SUNBIRD_REV}" == "${CUR_SUNBIRD_REV}" && \
-        "${LATEST_SITE_B2SUM}" == "${CUR_SITE_B2SUM}" ]]; then
+  local discord_changed=false
+  local sunbird_changed=false
+  if [[ "${LATEST_VER}" != "${CUR_VER}" || "${LATEST_DISTRO_URL}" != "${CUR_DISTRO_URL}" ]]; then
+    discord_changed=true
+  fi
+  if [[ "${LATEST_SITE_SHA256}" != "${CUR_SUNBIRD_SHA256}" ]]; then
+    sunbird_changed=true
+  fi
+
+  if [[ "${FORCE_UPDATE}" != true && "${discord_changed}" == false && "${sunbird_changed}" == false ]]; then
     log_info "Already up to date (${CUR_VER}-${CUR_REL}, loader ${CUR_SUNBIRD_VER})."
     exit 0
   fi
 
+  if [[ "${sunbird_changed}" == true || "${FORCE_UPDATE}" == true ]]; then
+    fetch_sunbird_prerelease
+  else
+    LATEST_SUNBIRD_VER="${CUR_SUNBIRD_VER}"
+    LATEST_SUNBIRD_REV="${CUR_SUNBIRD_REV}"
+  fi
+
   local new_ver="${CUR_VER}"
   local new_rel=$(( CUR_REL + 1 ))
-  if [[ "${LATEST_VER}" != "${CUR_VER}" || "${LATEST_DISTRO_URL}" != "${CUR_DISTRO_URL}" ]]; then
+  if [[ "${discord_changed}" == true ]]; then
     new_ver="${LATEST_VER}"
     new_rel=1
   fi
@@ -311,8 +384,14 @@ main() {
   (
     cd -- "${SCRIPT_DIR}"
     SRCDEST="${WORKDIR}/srcdest" updpkgsums
+    restore_sunbird_skip_sum
     makepkg --printsrcinfo > "${SRCINFO_FILE}"
   )
+
+  if ! grep -qE '^[[:space:]]*b2sums = SKIP$' "${SRCINFO_FILE}"; then
+    log_error "Generated .SRCINFO is missing SKIP checksum for Sunbird source"
+    exit 1
+  fi
 
   if [[ "${NO_BUILD}" != true ]]; then
     local pkgdest="${WORKDIR}/pkgdest"

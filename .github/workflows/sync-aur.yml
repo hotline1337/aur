@@ -2,7 +2,7 @@ name: Sync packages
 
 on:
   schedule:
-    - cron: '0 0 * * *'
+    - cron: '0 */2 * * *'
   workflow_dispatch:
 
 permissions:
@@ -213,12 +213,13 @@ jobs:
           DISCORD_MANIFEST_URL="https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel=development&platform=linux&arch=x64"
           DISCORD_DEFAULT_PREFIX="https://development.dl2.discordapp.net/distro/phoenix/development/linux/x64/"
           SUNBIRD_SITE_URL="https://github.com/sunbird-tools/sunbird/releases/download/prerelease-build/site.tar.gz"
+          SUNBIRD_RELEASE_API="https://api.github.com/repos/sunbird-tools/sunbird/releases/tags/prerelease-build"
 
           CUR_FIELDS=$(
             # shellcheck source=/dev/null
             source "$PKG_DIR/PKGBUILD"
             printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
-              "$pkgver" "$pkgrel" "$_sunbird_ver" "$_sunbird_rev" "$_distro_url" "${b2sums[1]:-}"
+              "$pkgver" "$pkgrel" "$_sunbird_ver" "$_sunbird_rev" "$_distro_url" "${_sunbird_sha256:-}"
           )
           mapfile -t CUR_ARR <<< "$CUR_FIELDS"
           CUR_PKGVER="${CUR_ARR[0]:-}"
@@ -226,7 +227,7 @@ jobs:
           CUR_SUNBIRD_VER="${CUR_ARR[2]:-}"
           CUR_SUNBIRD_REV="${CUR_ARR[3]:-}"
           CUR_DISTRO_URL="${CUR_ARR[4]:-}"
-          CUR_SITE_B2SUM="${CUR_ARR[5]:-}"
+          CUR_SUNBIRD_SHA256="${CUR_ARR[5]:-}"
 
           if [[ -z "$CUR_PKGVER" || ! "$CUR_PKGREL" =~ ^[0-9]+$ ]]; then
             echo "Nieprawidłowe pkgver/pkgrel w $PKG_DIR/PKGBUILD ('$CUR_PKGVER'-'$CUR_PKGREL')" >&2
@@ -245,41 +246,13 @@ jobs:
             exit 1
           fi
 
-          TMP_DIR=$(mktemp -d)
-          trap 'rm -rf -- "$TMP_DIR"' EXIT
-
-          curl -fsSL --connect-timeout 15 --max-time 300 -o "$TMP_DIR/site.tar.gz" "$SUNBIRD_SITE_URL"
-          tar -xzf "$TMP_DIR/site.tar.gz" -C "$TMP_DIR" "version.json" "plugins/libphoenix-linux-x86_64.so"
-
-          NEW_SUNBIRD_VER=$(jq -r '.loader // empty' "$TMP_DIR/version.json")
-          WANT_CRC=$(jq -r '.loader_crcs["libphoenix-linux-x86_64.so"] // empty' "$TMP_DIR/version.json")
-          if [[ -z "$NEW_SUNBIRD_VER" || ! "$NEW_SUNBIRD_VER" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "Nieprawidłowa wersja loadera w site.tar.gz: '$NEW_SUNBIRD_VER'" >&2
-            exit 1
-          fi
-
-          GOT_CRC=$(gzip -c < "$TMP_DIR/plugins/libphoenix-linux-x86_64.so" | tail -c8 | od -An -N4 -tu4 | tr -d ' \n')
-          if [[ -z "$WANT_CRC" || "$WANT_CRC" != "$GOT_CRC" ]]; then
-            echo "Niezgodność CRC-32 loadera Sunbird (version.json='$WANT_CRC', got='$GOT_CRC')" >&2
-            exit 1
-          fi
-
-          NEW_SITE_B2SUM=$(b2sum "$TMP_DIR/site.tar.gz" | awk '{print $1}')
-
-          SHORT_SHA="${NEW_SUNBIRD_VER#*-}"
-          SHORT_SHA="${SHORT_SHA%%-*}"
-          if [[ ! "$SHORT_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
-            echo "Nie udało się odczytać skróconego commita z loadera '$NEW_SUNBIRD_VER'" >&2
-            exit 1
-          fi
-
-          COMMIT_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
+          SUNBIRD_RELEASE_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/sunbird-tools/sunbird/commits/$SHORT_SHA")
-          NEW_SUNBIRD_REV=$(jq -r '.sha // empty' <<< "$COMMIT_JSON")
-          if [[ ! "$NEW_SUNBIRD_REV" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "Nie udało się rozwiązać commita Sunbird dla '$SHORT_SHA'" >&2
+            "$SUNBIRD_RELEASE_API")
+          NEW_SITE_SHA256=$(jq -r '(.assets[] | select(.name == "site.tar.gz") | .digest // empty) | sub("^sha256:"; "")' <<< "$SUNBIRD_RELEASE_JSON")
+          if [[ ! "$NEW_SITE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Nie udało się odczytać digest SHA-256 dla site.tar.gz z release prerelease-build ('$NEW_SITE_SHA256')" >&2
             exit 1
           fi
 
@@ -288,7 +261,7 @@ jobs:
           if [[ "$NEW_DISCORD_VER" != "$CUR_PKGVER" || "$NEW_DISTRO_URL" != "$CUR_DISTRO_URL" ]]; then
             DISCORD_CHANGED=true
           fi
-          if [[ "$NEW_SUNBIRD_VER" != "$CUR_SUNBIRD_VER" || "$NEW_SUNBIRD_REV" != "$CUR_SUNBIRD_REV" || "$NEW_SITE_B2SUM" != "$CUR_SITE_B2SUM" ]]; then
+          if [[ "$NEW_SITE_SHA256" != "$CUR_SUNBIRD_SHA256" ]]; then
             SUNBIRD_CHANGED=true
           fi
 
@@ -296,6 +269,53 @@ jobs:
             echo "discord-phoenix-sunbird-prerelease-bin jest aktualny ($CUR_PKGVER-$CUR_PKGREL, sunbird $CUR_SUNBIRD_VER)."
             printf 'changed=false\n' >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf -- "$TMP_DIR"' EXIT
+
+          if [[ "$SUNBIRD_CHANGED" == true ]]; then
+            curl -fsSL --connect-timeout 15 --max-time 300 -o "$TMP_DIR/site.tar.gz" "$SUNBIRD_SITE_URL"
+            GOT_SITE_SHA256=$(sha256sum "$TMP_DIR/site.tar.gz" | awk '{print $1}')
+            if [[ "$GOT_SITE_SHA256" != "$NEW_SITE_SHA256" ]]; then
+              echo "Niezgodność SHA-256 site.tar.gz (release='$NEW_SITE_SHA256', got='$GOT_SITE_SHA256')" >&2
+              exit 1
+            fi
+
+            tar -xzf "$TMP_DIR/site.tar.gz" -C "$TMP_DIR" "version.json" "plugins/libphoenix-linux-x86_64.so"
+
+            NEW_SUNBIRD_VER=$(jq -r '.loader // empty' "$TMP_DIR/version.json")
+            WANT_CRC=$(jq -r '.loader_crcs["libphoenix-linux-x86_64.so"] // empty' "$TMP_DIR/version.json")
+            if [[ -z "$NEW_SUNBIRD_VER" || ! "$NEW_SUNBIRD_VER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+              echo "Nieprawidłowa wersja loadera w site.tar.gz: '$NEW_SUNBIRD_VER'" >&2
+              exit 1
+            fi
+
+            GOT_CRC=$(gzip -c < "$TMP_DIR/plugins/libphoenix-linux-x86_64.so" | tail -c8 | od -An -N4 -tu4 | tr -d ' \n')
+            if [[ -z "$WANT_CRC" || "$WANT_CRC" != "$GOT_CRC" ]]; then
+              echo "Niezgodność CRC-32 loadera Sunbird (version.json='$WANT_CRC', got='$GOT_CRC')" >&2
+              exit 1
+            fi
+
+            SHORT_SHA="${NEW_SUNBIRD_VER#*-}"
+            SHORT_SHA="${SHORT_SHA%%-*}"
+            if [[ ! "$SHORT_SHA" =~ ^[0-9a-f]{7,40}$ ]]; then
+              echo "Nie udało się odczytać skróconego commita z loadera '$NEW_SUNBIRD_VER'" >&2
+              exit 1
+            fi
+
+            COMMIT_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/sunbird-tools/sunbird/commits/$SHORT_SHA")
+            NEW_SUNBIRD_REV=$(jq -r '.sha // empty' <<< "$COMMIT_JSON")
+            if [[ ! "$NEW_SUNBIRD_REV" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Nie udało się rozwiązać commita Sunbird dla '$SHORT_SHA'" >&2
+              exit 1
+            fi
+          else
+            NEW_SUNBIRD_VER="$CUR_SUNBIRD_VER"
+            NEW_SUNBIRD_REV="$CUR_SUNBIRD_REV"
           fi
 
           if [[ "$DISCORD_CHANGED" == true && "$SUNBIRD_CHANGED" == true ]]; then
@@ -327,6 +347,7 @@ jobs:
             -v pkgrel="$NEW_PKGREL" \
             -v sunbird_ver="$NEW_SUNBIRD_VER" \
             -v sunbird_rev="$NEW_SUNBIRD_REV" \
+            -v sunbird_sha256="$NEW_SITE_SHA256" \
             -v distro_url="$DISTRO_URL_EXPR" \
             '
             BEGIN { OFS = "=" }
@@ -334,6 +355,7 @@ jobs:
             /^pkgrel=/ { print "pkgrel", pkgrel; next }
             /^_sunbird_ver=/ { print "_sunbird_ver", "\"" sunbird_ver "\""; next }
             /^_sunbird_rev=/ { print "_sunbird_rev", "\"" sunbird_rev "\""; next }
+            /^_sunbird_sha256=/ { print "_sunbird_sha256", "\"" sunbird_sha256 "\""; next }
             /^_distro_url=/ { print "_distro_url", "\"" distro_url "\""; next }
             { print }
             ' "$PKG_DIR/PKGBUILD" > "$TMP_DIR/PKGBUILD.new"
@@ -391,7 +413,34 @@ jobs:
               fi
               if [[ "$DISCORD_CHANGED" == "true" ]]; then
                 cd /pkg/discord-phoenix-sunbird-prerelease-bin
-                su builder -c "SRCDEST=/tmp updpkgsums && makepkg --printsrcinfo > .SRCINFO"
+                su builder -c "SRCDEST=/tmp updpkgsums"
+                awk '\''
+                  BEGIN { in_b2=0; idx=0 }
+                  /^b2sums=\(/ { in_b2=1; idx=1; print; next }
+                  in_b2 {
+                    idx++
+                    if (idx == 2) sub(/\x27[^\x27]*\x27|"[^"]*"/, "\x27SKIP\x27")
+                    if ($0 ~ /\)[[:space:]]*(#.*)?$/) in_b2=0
+                    print
+                    next
+                  }
+                  { print }
+                '\'' PKGBUILD > PKGBUILD.tmp
+                mv -- PKGBUILD.tmp PKGBUILD
+                chown builder:builder PKGBUILD
+                su builder -c "makepkg --printsrcinfo > .SRCINFO"
+                (
+                  # shellcheck source=/dev/null
+                  source ./PKGBUILD
+                  if [[ "${b2sums[1]:-}" != "SKIP" ]]; then
+                    echo "Błąd: nie udało się zachować SKIP dla Sunbird w PKGBUILD" >&2
+                    exit 1
+                  fi
+                )
+                if ! grep -qE "^[[:space:]]*b2sums = SKIP$" .SRCINFO; then
+                  echo "Błąd: wygenerowany .SRCINFO nie zawiera b2sums = SKIP" >&2
+                  exit 1
+                fi
                 GOT_SHA256=$(su builder -c "sha256sum \"/tmp/discord-phoenix-${DISCORD_PKGVER}.distro\"" | awk "{print \$1}")
                 if [[ "$GOT_SHA256" != "$DISCORD_SHA256" ]]; then
                   echo "Niezgodność SHA-256 paczki Discord (oczekiwano $DISCORD_SHA256, otrzymano $GOT_SHA256)" >&2
