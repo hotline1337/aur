@@ -212,14 +212,15 @@ jobs:
           PKG_DIR="discord-phoenix-sunbird-prerelease-bin"
           DISCORD_MANIFEST_URL="https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel=development&platform=linux&arch=x64"
           DISCORD_DEFAULT_PREFIX="https://development.dl2.discordapp.net/distro/phoenix/development/linux/x64/"
-          SUNBIRD_SITE_URL="https://github.com/sunbird-tools/sunbird/releases/download/prerelease-build/site.tar.gz"
-          SUNBIRD_RELEASE_API="https://api.github.com/repos/sunbird-tools/sunbird/releases/tags/prerelease-build"
+          SUNBIRD_REPO_API="https://api.github.com/repos/sunbird-tools/sunbird"
+          SUNBIRD_DOWNLOAD_BASE="https://github.com/sunbird-tools/sunbird/releases/download"
+          SUNBIRD_PRE_TAG="prerelease-build"
 
           CUR_FIELDS=$(
             # shellcheck source=/dev/null
             source "$PKG_DIR/PKGBUILD"
-            printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
-              "$pkgver" "$pkgrel" "$_sunbird_ver" "$_sunbird_rev" "$_distro_url" "${_sunbird_sha256:-}"
+            printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+              "$pkgver" "$pkgrel" "$_sunbird_ver" "$_sunbird_rev" "$_distro_url" "${_sunbird_sha256:-}" "${_sunbird_release:-}"
           )
           mapfile -t CUR_ARR <<< "$CUR_FIELDS"
           CUR_PKGVER="${CUR_ARR[0]:-}"
@@ -228,6 +229,7 @@ jobs:
           CUR_SUNBIRD_REV="${CUR_ARR[3]:-}"
           CUR_DISTRO_URL="${CUR_ARR[4]:-}"
           CUR_SUNBIRD_SHA256="${CUR_ARR[5]:-}"
+          CUR_SUNBIRD_RELEASE="${CUR_ARR[6]:-}"
 
           if [[ -z "$CUR_PKGVER" || ! "$CUR_PKGREL" =~ ^[0-9]+$ ]]; then
             echo "Nieprawidłowe pkgver/pkgrel w $PKG_DIR/PKGBUILD ('$CUR_PKGVER'-'$CUR_PKGREL')" >&2
@@ -246,13 +248,85 @@ jobs:
             exit 1
           fi
 
-          SUNBIRD_RELEASE_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
+          TMP_DIR=$(mktemp -d)
+          trap 'rm -rf -- "$TMP_DIR"' EXIT
+
+          LATEST_RELEASE_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "$SUNBIRD_RELEASE_API")
-          NEW_SITE_SHA256=$(jq -r '(.assets[] | select(.name == "site.tar.gz") | .digest // empty) | sub("^sha256:"; "")' <<< "$SUNBIRD_RELEASE_JSON")
+            "$SUNBIRD_REPO_API/releases/latest")
+          LATEST_TAG=$(jq -r '.tag_name // empty' <<< "$LATEST_RELEASE_JSON")
+          if [[ ! "$LATEST_TAG" =~ ^[A-Za-z0-9._-]+$ || "$LATEST_TAG" == "." || "$LATEST_TAG" == ".." ]]; then
+            echo "Nieprawidłowy tag latest release Sunbird: '$LATEST_TAG'" >&2
+            exit 1
+          fi
+
+          PRE_HTTP_CODE=$(curl -sS --connect-timeout 15 --max-time 60 \
+            -o "$TMP_DIR/prerelease.json" -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$SUNBIRD_REPO_API/releases/tags/$SUNBIRD_PRE_TAG")
+
+          SELECTED_TAG="$LATEST_TAG"
+          SELECTED_RELEASE_JSON="$LATEST_RELEASE_JSON"
+
+          if [[ "$PRE_HTTP_CODE" == "200" ]]; then
+            COMPARE_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$SUNBIRD_REPO_API/compare/${LATEST_TAG}...${SUNBIRD_PRE_TAG}")
+            COMPARE_STATUS=$(jq -r '.status // empty' <<< "$COMPARE_JSON")
+
+            case "$COMPARE_STATUS" in
+              ahead)
+                SELECTED_TAG="$SUNBIRD_PRE_TAG"
+                SELECTED_RELEASE_JSON=$(cat "$TMP_DIR/prerelease.json")
+                echo "Wybrano Sunbird $SUNBIRD_PRE_TAG (nowszy niż $LATEST_TAG: ahead)."
+                ;;
+              behind|identical)
+                echo "Wybrano Sunbird $LATEST_TAG ($SUNBIRD_PRE_TAG nie jest nowszy: $COMPARE_STATUS)."
+                ;;
+              diverged)
+                # Fallback na datę committera, gdy historia tagów się rozjechała (np. cherry-pick/rebase).
+                LATEST_COMMIT_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  "$SUNBIRD_REPO_API/commits/${LATEST_TAG}")
+                PRE_COMMIT_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
+                  -H "Authorization: Bearer $GH_TOKEN" \
+                  -H "Accept: application/vnd.github+json" \
+                  "$SUNBIRD_REPO_API/commits/${SUNBIRD_PRE_TAG}")
+                LATEST_TS=$(jq -r '.commit.committer.date | fromdateiso8601' <<< "$LATEST_COMMIT_JSON")
+                PRE_TS=$(jq -r '.commit.committer.date | fromdateiso8601' <<< "$PRE_COMMIT_JSON")
+                if [[ ! "$LATEST_TS" =~ ^[0-9]+$ || ! "$PRE_TS" =~ ^[0-9]+$ ]]; then
+                  echo "Nie udało się porównać dat commitów dla $LATEST_TAG i $SUNBIRD_PRE_TAG" >&2
+                  exit 1
+                fi
+                if (( PRE_TS > LATEST_TS )); then
+                  SELECTED_TAG="$SUNBIRD_PRE_TAG"
+                  SELECTED_RELEASE_JSON=$(cat "$TMP_DIR/prerelease.json")
+                  echo "Wybrano Sunbird $SUNBIRD_PRE_TAG (diverged, commit nowszy niż $LATEST_TAG)."
+                else
+                  echo "Wybrano Sunbird $LATEST_TAG (diverged, $SUNBIRD_PRE_TAG nie jest nowszy)."
+                fi
+                ;;
+              *)
+                echo "Nieznany status porównania ${LATEST_TAG}...${SUNBIRD_PRE_TAG}: '$COMPARE_STATUS'" >&2
+                exit 1
+                ;;
+            esac
+          elif [[ "$PRE_HTTP_CODE" == "404" ]]; then
+            echo "Wybrano Sunbird $LATEST_TAG (brak release $SUNBIRD_PRE_TAG)."
+          else
+            echo "Błąd pobierania release $SUNBIRD_PRE_TAG (HTTP $PRE_HTTP_CODE)." >&2
+            exit 1
+          fi
+
+          NEW_SUNBIRD_RELEASE_URL="${SUNBIRD_DOWNLOAD_BASE}/${SELECTED_TAG}"
+          SUNBIRD_SITE_URL="${NEW_SUNBIRD_RELEASE_URL}/site.tar.gz"
+          NEW_SITE_SHA256=$(jq -r '(.assets[] | select(.name == "site.tar.gz") | .digest // empty) | sub("^sha256:"; "")' <<< "$SELECTED_RELEASE_JSON")
           if [[ ! "$NEW_SITE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "Nie udało się odczytać digest SHA-256 dla site.tar.gz z release prerelease-build ('$NEW_SITE_SHA256')" >&2
+            echo "Nie udało się odczytać digest SHA-256 dla site.tar.gz z release $SELECTED_TAG ('$NEW_SITE_SHA256')" >&2
             exit 1
           fi
 
@@ -261,18 +335,15 @@ jobs:
           if [[ "$NEW_DISCORD_VER" != "$CUR_PKGVER" || "$NEW_DISTRO_URL" != "$CUR_DISTRO_URL" ]]; then
             DISCORD_CHANGED=true
           fi
-          if [[ "$NEW_SITE_SHA256" != "$CUR_SUNBIRD_SHA256" ]]; then
+          if [[ "$NEW_SITE_SHA256" != "$CUR_SUNBIRD_SHA256" || "$NEW_SUNBIRD_RELEASE_URL" != "$CUR_SUNBIRD_RELEASE" ]]; then
             SUNBIRD_CHANGED=true
           fi
 
           if [[ "$DISCORD_CHANGED" == false && "$SUNBIRD_CHANGED" == false ]]; then
-            echo "discord-phoenix-sunbird-prerelease-bin jest aktualny ($CUR_PKGVER-$CUR_PKGREL, sunbird $CUR_SUNBIRD_VER)."
+            echo "discord-phoenix-sunbird-prerelease-bin jest aktualny ($CUR_PKGVER-$CUR_PKGREL, sunbird $SELECTED_TAG $CUR_SUNBIRD_VER)."
             printf 'changed=false\n' >> "$GITHUB_OUTPUT"
             exit 0
           fi
-
-          TMP_DIR=$(mktemp -d)
-          trap 'rm -rf -- "$TMP_DIR"' EXIT
 
           if [[ "$SUNBIRD_CHANGED" == true ]]; then
             curl -fsSL --connect-timeout 15 --max-time 300 -o "$TMP_DIR/site.tar.gz" "$SUNBIRD_SITE_URL"
@@ -307,7 +378,7 @@ jobs:
             COMMIT_JSON=$(curl -fsSL --connect-timeout 15 --max-time 60 \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/sunbird-tools/sunbird/commits/$SHORT_SHA")
+              "$SUNBIRD_REPO_API/commits/$SHORT_SHA")
             NEW_SUNBIRD_REV=$(jq -r '.sha // empty' <<< "$COMMIT_JSON")
             if [[ ! "$NEW_SUNBIRD_REV" =~ ^[0-9a-f]{40}$ ]]; then
               echo "Nie udało się rozwiązać commita Sunbird dla '$SHORT_SHA'" >&2
@@ -348,6 +419,7 @@ jobs:
             -v sunbird_ver="$NEW_SUNBIRD_VER" \
             -v sunbird_rev="$NEW_SUNBIRD_REV" \
             -v sunbird_sha256="$NEW_SITE_SHA256" \
+            -v sunbird_release="$NEW_SUNBIRD_RELEASE_URL" \
             -v distro_url="$DISTRO_URL_EXPR" \
             '
             BEGIN { OFS = "=" }
@@ -356,6 +428,7 @@ jobs:
             /^_sunbird_ver=/ { print "_sunbird_ver", "\"" sunbird_ver "\""; next }
             /^_sunbird_rev=/ { print "_sunbird_rev", "\"" sunbird_rev "\""; next }
             /^_sunbird_sha256=/ { print "_sunbird_sha256", "\"" sunbird_sha256 "\""; next }
+            /^_sunbird_release=/ { print "_sunbird_release", "\"" sunbird_release "\""; next }
             /^_distro_url=/ { print "_distro_url", "\"" distro_url "\""; next }
             { print }
             ' "$PKG_DIR/PKGBUILD" > "$TMP_DIR/PKGBUILD.new"
