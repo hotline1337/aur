@@ -47,22 +47,32 @@ jobs:
             exit 1
           fi
 
-          BEST_TAG=$(printf '%s\n' "$TAGS" | sort -rV | head -n 1)
+          # Sort stable releases above -beta.N for the same base version (GNU sort -V puts -beta.N higher).
+          BEST_TAG=$(
+            while IFS= read -r tag; do
+              if [[ "$tag" =~ ^nym-vpn-v([0-9.]+)(-beta\.([0-9]+))?$ ]]; then
+                base="${BASH_REMATCH[1]}"
+                if [[ -n "${BASH_REMATCH[3]:-}" ]]; then
+                  printf '%s\t0\t%s\t%s\n' "$base" "${BASH_REMATCH[3]}" "$tag"
+                else
+                  printf '%s\t1\t0\t%s\n' "$base" "$tag"
+                fi
+              fi
+            done <<< "$TAGS" | LC_ALL=C sort -t $'\t' -k1,1rV -k2,2rn -k3,3rn | awk -F '\t' 'NR == 1 { print $4 }'
+          )
 
           if [[ "$BEST_TAG" =~ ^nym-vpn-v([0-9.]+)(-beta\.([0-9]+))?$ ]]; then
             BEST_PKGVER="${BASH_REMATCH[1]}"
-            BEST_PKGREL="${BASH_REMATCH[3]:-1}"
             BEST_DLVER="${BEST_TAG#nym-vpn-v}"
           else
             echo "Nierozpoznany format tagu: $BEST_TAG" >&2
             exit 1
           fi
 
-          echo "Wybrano wydanie: $BEST_TAG -> pkgver=$BEST_PKGVER pkgrel=$BEST_PKGREL dlver=$BEST_DLVER"
+          echo "Wybrano wydanie: $BEST_TAG -> pkgver=$BEST_PKGVER dlver=$BEST_DLVER"
           {
             printf 'tag=%s\n' "$BEST_TAG"
             printf 'pkgver=%s\n' "$BEST_PKGVER"
-            printf 'pkgrel=%s\n' "$BEST_PKGREL"
             printf 'dlver=%s\n' "$BEST_DLVER"
           } >> "$GITHUB_OUTPUT"
 
@@ -70,24 +80,40 @@ jobs:
         id: compare_nym
         env:
           NEW_DLVER: ${{ steps.latest_nym.outputs.dlver }}
+          NEW_PKGVER: ${{ steps.latest_nym.outputs.pkgver }}
         run: |
           set -Eeuo pipefail
 
           CUR_DLVER=$(grep '^_dlver=' nym-vpn-app-beta-bin/PKGBUILD | cut -d= -f2 | tr -d "'\" ")
+          CUR_PKGVER=$(grep '^pkgver=' nym-vpn-app-beta-bin/PKGBUILD | cut -d= -f2 | tr -d "'\" ")
+          CUR_REL=$(grep '^pkgrel=' nym-vpn-app-beta-bin/PKGBUILD | cut -d= -f2 | tr -d "'\" ")
+
+          if [[ ! "$CUR_REL" =~ ^[0-9]+$ ]]; then
+            echo "Nieprawidłowe pkgrel w nym-vpn-app-beta-bin/PKGBUILD: '$CUR_REL'" >&2
+            exit 1
+          fi
 
           if [[ "$CUR_DLVER" == "$NEW_DLVER" ]]; then
             echo "Wersja NymVPN w PKGBUILD ($CUR_DLVER) jest aktualna."
             printf 'changed=false\n' >> "$GITHUB_OUTPUT"
           else
-            echo "Wykryto nową wersję NymVPN: $NEW_DLVER (obecna: $CUR_DLVER)"
-            printf 'changed=true\n' >> "$GITHUB_OUTPUT"
+            if [[ "$CUR_PKGVER" == "$NEW_PKGVER" ]]; then
+              NEW_REL=$(( CUR_REL + 1 ))
+            else
+              NEW_REL=1
+            fi
+            echo "Wykryto nową wersję NymVPN: $NEW_DLVER -> ${NEW_PKGVER}-${NEW_REL} (obecna: $CUR_DLVER, ${CUR_PKGVER}-${CUR_REL})"
+            {
+              printf 'changed=true\n'
+              printf 'pkgrel=%s\n' "$NEW_REL"
+            } >> "$GITHUB_OUTPUT"
           fi
 
       - name: Zaktualizuj PKGBUILDy NymVPN
         if: steps.compare_nym.outputs.changed == 'true'
         env:
           PKGVER: ${{ steps.latest_nym.outputs.pkgver }}
-          PKGREL: ${{ steps.latest_nym.outputs.pkgrel }}
+          PKGREL: ${{ steps.compare_nym.outputs.pkgrel }}
           DLVER: ${{ steps.latest_nym.outputs.dlver }}
         run: |
           set -Eeuo pipefail
