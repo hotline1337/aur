@@ -1,7 +1,7 @@
 pkgbase = nym-vpn-app-beta-bin
 	pkgdesc = NymVPN desktop client (Beta)
 	pkgver = 2026.18.0
-	pkgrel = 1
+	pkgrel = 3
 	url = https://github.com/nymtech/nym-vpn-client
 	arch = x86_64
 	arch = aarch64
