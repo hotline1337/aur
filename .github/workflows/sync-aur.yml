@@ -69,19 +69,17 @@ jobs:
       - name: Porównaj NymVPN z aktualnym PKGBUILD
         id: compare_nym
         env:
-          NEW_VER: ${{ steps.latest_nym.outputs.pkgver }}
-          NEW_REL: ${{ steps.latest_nym.outputs.pkgrel }}
+          NEW_DLVER: ${{ steps.latest_nym.outputs.dlver }}
         run: |
           set -Eeuo pipefail
 
-          CUR_VER=$(grep '^pkgver=' nym-vpn-app-beta-bin/PKGBUILD | cut -d= -f2 | tr -d "'\" ")
-          CUR_REL=$(grep '^pkgrel=' nym-vpn-app-beta-bin/PKGBUILD | cut -d= -f2 | tr -d "'\" ")
+          CUR_DLVER=$(grep '^_dlver=' nym-vpn-app-beta-bin/PKGBUILD | cut -d= -f2 | tr -d "'\" ")
 
-          if [[ "$CUR_VER" == "$NEW_VER" && "$CUR_REL" == "$NEW_REL" ]]; then
-            echo "Wersja NymVPN w PKGBUILD ($CUR_VER-$CUR_REL) jest aktualna."
+          if [[ "$CUR_DLVER" == "$NEW_DLVER" ]]; then
+            echo "Wersja NymVPN w PKGBUILD ($CUR_DLVER) jest aktualna."
             printf 'changed=false\n' >> "$GITHUB_OUTPUT"
           else
-            echo "Wykryto nową wersję NymVPN: $NEW_VER-$NEW_REL (obecna: $CUR_VER-$CUR_REL)"
+            echo "Wykryto nową wersję NymVPN: $NEW_DLVER (obecna: $CUR_DLVER)"
             printf 'changed=true\n' >> "$GITHUB_OUTPUT"
           fi
 
