@@ -3,7 +3,7 @@
 _pkgname="discord-phoenix"
 pkgname="${_pkgname}-sunbird-prerelease-bin"
 pkgver=2.0.102043
-pkgrel=8
+pkgrel=9
 _sunbird_ver="2026.12.27.1605-f83b4ef1a-pre.1798387543"
 _sunbird_rev="f83b4ef1af8d9e6eb794b5154a3cbcaf9cd73617"
 _sunbird_sha256="e55d7399f4b6dfdc440f107aaa2b8b68599a206dd7c1113196b0dd86c946e981"
@@ -20,13 +20,14 @@ depends=(
   "cairo"
   "dbus"
   "expat"
-  "gcc-libs"
   "glib2"
   "glibc"
   "gtk3"
   "hicolor-icon-theme"
   "libcups"
+  "libgcc"
   "libpulse"
+  "libstdc++"
   "libva"
   "libx11"
   "libxcb"
